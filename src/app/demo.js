@@ -1,0 +1,51 @@
+// Fully original demo questions (written for this app; not taken from any
+// published TOEIC material). Used only by the in-app "デモ" button so the UI
+// can be tried without a private bank. Demo sessions are never uploaded.
+
+export const DEMO_BANK = [
+  {
+    source_id: 'demo:001',
+    source_book: 'demo',
+    source_label: 'デモ問題 1',
+    category: '品詞問題（副詞）',
+    question: 'The new scheduling software has made it ------- easier for staff to request time off.',
+    choices: { A: 'consider', B: 'considerable', C: 'considerably', D: 'consideration' },
+    correct_choice: 'C',
+    one_line_rule: '比較級 easier を修飾できるのは副詞 → -ly 形。',
+    translation: '新しいスケジュール管理ソフトのおかげで、社員が休暇を申請するのがかなり簡単になった。',
+    explanation: 'made it ------- easier の空所は比較級 easier を強める語。形容詞 considerable は名詞を修飾するため不可。副詞 considerably が正解。',
+    tags: ['demo', 'part_of_speech'],
+    verified: true,
+    added_at: '2026-12-08T00:00:00+09:00',
+  },
+  {
+    source_id: 'demo:002',
+    source_book: 'demo',
+    source_label: 'デモ問題 2',
+    category: '前置詞 vs 接続詞',
+    question: '------- the heavy rain, the outdoor product launch drew a large crowd.',
+    choices: { A: 'Although', B: 'Despite', C: 'However', D: 'Even if' },
+    correct_choice: 'B',
+    one_line_rule: '後ろが名詞句だけなら前置詞（Despite）、S+V があれば接続詞。',
+    translation: '大雨にもかかわらず、屋外での製品発表会には大勢の人が集まった。',
+    explanation: '空所の直後は the heavy rain という名詞句で動詞がない。Although / Even if は接続詞、However は副詞なので名詞句を導けない。',
+    tags: ['demo', 'preposition_conjunction'],
+    verified: true,
+    added_at: '2026-12-08T00:00:00+09:00',
+  },
+  {
+    source_id: 'demo:003',
+    source_book: 'demo',
+    source_label: 'デモ問題 3',
+    category: '主語と動詞の一致',
+    question: 'Each of the branch managers ------- expected to submit a quarterly budget by Friday.',
+    choices: { A: 'are', B: 'is', C: 'being', D: 'have been' },
+    correct_choice: 'B',
+    one_line_rule: 'Each of the + 複数名詞 は単数扱い → is。',
+    translation: '各支店長は金曜日までに四半期予算を提出することになっている。',
+    explanation: '主語は Each（単数）。of the branch managers に引っ張られて are を選ばないこと。being は述語動詞になれない。',
+    tags: ['demo', 'agreement'],
+    verified: true,
+    added_at: '2026-12-08T00:00:00+09:00',
+  },
+];

@@ -55,3 +55,29 @@ export function objectStore(name) {
 
 export const historyStore = objectStore('history');
 export const queueStore = objectStore('queue');
+
+/**
+ * Atomically persist a finished session (see buildFinishCommit in
+ * logic/queue.js): queue entry (only if not already queued) + local history
+ * record + removal of the in-progress session, in ONE readwrite transaction.
+ * If the app dies before it commits, nothing is written and the in-progress
+ * session can be resumed and finished again.
+ */
+export function commitFinish({ queue, history, kvDelete }) {
+  return open().then(
+    (db) =>
+      new Promise((resolve, reject) => {
+        const tx = db.transaction(['queue', 'history', 'kv'], 'readwrite');
+        const q = tx.objectStore('queue');
+        const existing = q.get(queue.path);
+        existing.onsuccess = () => {
+          if (!existing.result) q.put(queue);
+        };
+        tx.objectStore('history').put(history);
+        if (kvDelete) tx.objectStore('kv').delete(kvDelete);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error);
+      }),
+  );
+}

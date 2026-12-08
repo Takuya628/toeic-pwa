@@ -315,3 +315,4 @@ ul.plain li { padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 1
   min-height: calc(100dvh - 62px - var(--sat) - var(--sab));
 }
 .drill .drill-controls { margin-top: auto; }
+.error { color: var(--ng); }

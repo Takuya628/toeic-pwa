@@ -38,14 +38,29 @@ export function clear(el) {
  * In-app modal. Resolves with the `value` of the pressed action
  * (or `dismissValue` when the backdrop is tapped and `dismissValue` is set).
  */
+const openModals = new Set();
+
+/** Value that showModal() resolves with when closed by closeAllModals(). */
+export const MODAL_CLOSED = Symbol('modal-closed');
+
+/** Close every open modal (each resolves with MODAL_CLOSED). */
+export function closeAllModals() {
+  for (const close of [...openModals]) close(MODAL_CLOSED);
+}
+
 export function showModal({ title, body, actions, dismissValue }) {
   return new Promise((resolve) => {
     const root = document.getElementById('modal-root');
+    let done = false;
     const close = (v) => {
+      if (done) return;
+      done = true;
+      openModals.delete(close);
       backdrop.remove();
       document.removeEventListener('keydown', onKey);
       resolve(v);
     };
+    openModals.add(close);
     const onKey = (e) => {
       if (e.key === 'Escape' && dismissValue !== undefined) close(dismissValue);
     };

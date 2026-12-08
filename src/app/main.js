@@ -1,19 +1,19 @@
 // App shell: routing, settings, sync, Part 5 drill and mark sheet screens.
 
-import { createGitHubClient, GitHubError } from '../logic/github.js';
+import { createGitHubClient, GitHubError, sameTarget, formatTarget } from '../logic/github.js';
 import { buildDrillSet, buildDrillResult, bankRunway, DEFAULT_DRILL_CONFIG, MAX_REVIEW } from '../logic/drill.js';
 import { QuestionTimer, paceDeltaSec, formatPace } from '../logic/timer.js';
-import { makeSessionId, toLocalIso, resultPath } from '../logic/ids.js';
-import { enqueueResult, flushQueue, pendingCount } from '../logic/queue.js';
+import { makeSessionId, toLocalIso } from '../logic/ids.js';
+import { buildFinishCommit, flushQueue, pendingCount, discardEntry, retargetEntry, RETRYABLE } from '../logic/queue.js';
 import {
   PRESETS, CHOICES, createMarksheet, markAnswer, toggleUnsure, checkDeadline, enterOvertime,
   finishMarksheet, buildMarksheetResult, recordCheckpoint, noteHidden, remainingSec, elapsedSec,
   isEditable,
 } from '../logic/marksheet.js';
-import { kv, historyStore, queueStore } from './db.js';
+import { kv, historyStore, queueStore, commitFinish } from './db.js';
 import { syncAll } from './sync.js';
 import { DEMO_BANK } from './demo.js';
-import { h, append, clear, showModal, toast, mmss, fmtDateTime, wake } from './ui.js';
+import { h, append, clear, showModal, closeAllModals, MODAL_CLOSED, toast, mmss, fmtDateTime, wake } from './ui.js';
 
 const DEFAULT_SETTINGS = Object.freeze({
   owner: 'Takuya628',
@@ -29,6 +29,7 @@ const S = {
   bank: { items: [], sha: null, errors: [], synced_ms: null },
   keys: {},
   lastSync: null,
+  syncError: null, // last sync failure (cache kept)
   syncing: false,
   pending: 0,
   screen: 'home',
@@ -39,17 +40,27 @@ const S = {
 
 // ---------------------------------------------------------------- utilities
 
+/** The destination currently configured in settings. */
+function currentTarget() {
+  const { owner, repo, branch } = S.settings;
+  return { owner, repo, branch: branch || 'main' };
+}
+
 function client() {
-  const { owner, repo, branch, token } = S.settings;
-  if (!token || !owner || !repo) return null;
-  return createGitHubClient({ owner, repo, branch: branch || 'main', token });
+  const { token } = S.settings;
+  const t = currentTarget();
+  if (!token || !t.owner || !t.repo) return null;
+  return createGitHubClient({ ...t, token });
 }
 
 function describeError(e) {
   if (e instanceof GitHubError) {
+    if (e.kind === 'public-repo') return 'Public リポジトリです。結果は送信しません（Private にしてください）';
+    if (e.kind === 'repo') return 'リポジトリが見つからないかアクセス権がありません（404・PAT の対象リポジトリを確認）';
+    if (e.kind === 'branch') return `ブランチ「${S.settings.branch || 'main'}」が見つかりません（404）`;
     if (e.status === 401) return 'PAT が無効か期限切れです（401）';
     if (e.status === 403) return '権限不足またはレート制限です（403）';
-    if (e.status === 404) return 'リポジトリ / ブランチが見つかりません（404・PAT の対象リポジトリを確認）';
+    if (e.status === 404) return 'ファイルが見つかりません（404）';
     return e.message;
   }
   return 'ネットワークに接続できません';
@@ -110,12 +121,16 @@ async function tryFlush({ manual = false } = {}) {
   const c = client();
   const r = await flushQueue({ store: queueStore, client: c, online: navigator.onLine });
   await refreshPending();
-  if (manual) {
+  // A public destination is a hard block: always tell the user.
+  if (r.stopped === 'public-repo') toast('送信先が Public リポジトリのため送信をブロックしました', 5000);
+  else if (manual) {
     if (r.stopped === 'no-client') toast('設定で PAT を入力すると送信できます');
     else if (r.stopped === 'offline') toast('オフラインのため後で再送します');
     else if (r.stopped === 'auth') toast('PAT の権限を確認してください（送信停止）');
+    else if (r.stopped === 'repo') toast('送信先リポジトリにアクセスできません（設定を確認）');
     else if (r.sent) toast(`${r.sent} 件送信しました`);
     else if (r.failed) toast(`${r.failed} 件送信失敗（履歴画面で詳細）`);
+    else if (r.mismatched) toast(`送信先が設定と異なる結果が ${r.mismatched} 件あります（履歴画面で確認）`, 4000);
     else toast('未送信の結果はありません');
   }
   return r;
@@ -137,9 +152,19 @@ async function trySync({ manual = false } = {}) {
   try {
     const rep = await syncAll(c);
     await loadCache();
-    if (manual) toast(`同期完了: 問題 ${rep.bank} / キー ${rep.keys} / 新着結果 ${rep.newResults}`);
+    S.syncError = null;
+    if (manual) {
+      toast(
+        rep.incomplete
+          ? `同期は不完全です（一覧が切り詰められました）: 問題 ${rep.bank} / キー ${rep.keys}`
+          : `同期完了: 問題 ${rep.bank} / キー ${rep.keys} / 新着結果 ${rep.newResults}`,
+        rep.incomplete ? 5000 : 2600,
+      );
+    }
   } catch (e) {
-    if (manual) toast(`同期失敗: ${describeError(e)}`, 4000);
+    // The cached bank / keys / history are kept as they were.
+    S.syncError = describeError(e);
+    if (manual) toast(`同期失敗（キャッシュは保持）: ${S.syncError}`, 4000);
   } finally {
     S.syncing = false;
     renderStatus();
@@ -162,6 +187,12 @@ async function renderHome() {
     append(app, 
       !configured
         ? h('div', { class: 'banner info' }, '設定で Private リポジトリと PAT を登録すると問題バンクを同期できます。まずは「デモ」で操作を試せます。')
+        : null,
+      configured && S.syncError
+        ? h('div', { class: 'banner warn' }, `同期エラー: ${S.syncError}（オフライン用キャッシュはそのまま使えます）`)
+        : null,
+      S.lastSync && S.lastSync.incomplete
+        ? h('div', { class: 'banner warn' }, '前回の同期は不完全でした（GitHub が一覧を切り詰めました）。一部の結果・キーが未取得の可能性があります。')
         : null,
       S.bank.items.length && runway.low
         ? h(
@@ -253,7 +284,7 @@ async function startDrill(demo) {
     reviewReasons: set.reviewReasons,
     records: [],
     unsure: false,
-    timer: new QuestionTimer(),
+    timer: new QuestionTimer({ expectHeartbeat: true }),
   };
   await persistDrill();
   renderDrill();
@@ -261,7 +292,7 @@ async function startDrill(demo) {
 }
 
 async function resumeDrill(saved) {
-  S.drill = { ...saved, unsure: false, timer: new QuestionTimer() };
+  S.drill = { ...saved, unsure: false, timer: new QuestionTimer({ expectHeartbeat: true }) };
   if (S.drill.records.length >= S.drill.questions.length) return finishDrill();
   renderDrill();
   S.drill.timer.start();
@@ -269,8 +300,9 @@ async function resumeDrill(saved) {
 }
 
 async function persistDrill() {
-  if (!S.drill || S.drill.demo) return;
-  const { timer, ...plain } = S.drill;
+  // Never re-create the in-progress record while the finish commit runs.
+  if (!S.drill || S.drill.demo || S.drill.finishing) return;
+  const { timer, finishing, ...plain } = S.drill;
   await kv.set('active_drill', plain);
 }
 
@@ -404,6 +436,9 @@ async function quitDrill() {
 
 async function finishDrill() {
   const d = S.drill;
+  // Run at most once per session (answer timeout + "save" can both land here).
+  if (!d || d.finishing) return;
+  d.finishing = true;
   stopTick();
   const byId = new Map(d.questions.map((q) => [q.source_id, q]));
   const now = Date.now();
@@ -414,11 +449,20 @@ async function finishDrill() {
     config: d.config,
     records: d.records.map((r) => ({ ...r, question: byId.get(r.source_id) })),
   });
+  if (!d.demo) {
+    // Queue + history + removal of the in-progress drill: one transaction.
+    try {
+      await commitFinish(buildFinishCommit(result, { target: currentTarget(), now, activeKey: 'active_drill' }));
+    } catch {
+      // Nothing was written: the drill stays resumable from home.
+      d.finishing = false;
+      S.drill = null;
+      toast('結果を保存できませんでした。ホームから再開して終了し直してください', 5000);
+      return renderHome();
+    }
+  }
   S.drill = null;
   if (!d.demo) {
-    await enqueueResult(queueStore, result);
-    await historyStore.put({ path: resultPath(result), sha: null, result, local: true });
-    await kv.del('active_drill');
     await refreshPending();
     tryFlush();
   }
@@ -582,7 +626,7 @@ function resumeMarksheet(saved) {
 }
 
 function persistMs() {
-  if (S.ms) kv.set('active_marksheet', S.ms.s);
+  if (S.ms && !S.ms.finishing) kv.set('active_marksheet', S.ms.s);
 }
 
 function renderMarksheetRun() {
@@ -707,10 +751,13 @@ function updateMsHud() {
 }
 
 async function deadlineFlow() {
-  if (deadlineOpen || !S.ms) return;
-  const s = S.ms.s;
+  if (deadlineOpen || !S.ms || S.ms.finishing) return;
+  const ms = S.ms;
+  const s = ms.s;
   if (s.phase !== 'deadline') return;
   deadlineOpen = true;
+  // e.g. an open "終了して採点しますか？" dialog: the deadline dialog replaces it.
+  closeAllModals();
   const total = s.to - s.from + 1;
   const v = await showModal({
     title: `時間です（${s.time_limit_sec >= 60 ? `${Math.round(s.time_limit_sec / 60)}分` : `${s.time_limit_sec}秒`}）`,
@@ -725,7 +772,7 @@ async function deadlineFlow() {
     ].filter(Boolean),
   });
   deadlineOpen = false;
-  if (!S.ms) return;
+  if (S.ms !== ms || ms.finishing || v === MODAL_CLOSED) return;
   if (v === 'over') {
     enterOvertime(s, Date.now());
     persistMs();
@@ -737,7 +784,9 @@ async function deadlineFlow() {
 }
 
 async function finishMsFlow() {
-  const s = S.ms.s;
+  const ms = S.ms;
+  if (!ms || ms.finishing) return;
+  const s = ms.s;
   const total = s.to - s.from + 1;
   const blanks = total - Object.keys(s.answers).length;
   const v = await showModal({
@@ -749,20 +798,33 @@ async function finishMsFlow() {
     ],
     dismissValue: 'no',
   });
-  if (v === 'yes') finishMs();
+  // The dialog may have been closed by the deadline, or the session finished meanwhile.
+  if (v === 'yes' && S.ms === ms && !ms.finishing) finishMs();
 }
 
 async function finishMs() {
-  const s = S.ms.s;
-  finishMarksheet(s, Date.now());
+  const ms = S.ms;
+  // Run at most once per session.
+  if (!ms || ms.finishing) return;
+  ms.finishing = true;
+  closeAllModals();
+  stopTick();
+  const s = ms.s;
+  const now = Date.now();
+  finishMarksheet(s, now);
   const keyRec = s.test_id ? S.keys[s.test_id] : null;
   const result = buildMarksheetResult(s, keyRec ? keyRec.key : null);
-  S.ms = null;
-  stopTick();
   await wake.release();
-  await enqueueResult(queueStore, result);
-  await historyStore.put({ path: resultPath(result), sha: null, result, local: true });
-  await kv.del('active_marksheet');
+  // Queue + history + removal of the in-progress sheet: one transaction.
+  try {
+    await commitFinish(buildFinishCommit(result, { target: currentTarget(), now, activeKey: 'active_marksheet' }));
+  } catch {
+    // Nothing was written: the stored in-progress sheet can be resumed and finished again.
+    S.ms = null;
+    toast('結果を保存できませんでした。ホームから再開して終了し直してください', 5000);
+    return renderHome();
+  }
+  S.ms = null;
   await refreshPending();
   tryFlush();
   renderMarksheetResult(result);
@@ -912,11 +974,17 @@ function renderSettings() {
               out.textContent = '接続中…';
               try {
                 const info = await c.testConnection();
-                out.textContent =
-                  `OK: ${info.full_name}（${info.private ? 'Private' : '⚠ Public リポジトリです'}` +
-                  `${info.can_push === false ? '・書き込み権限なし' : ''}）`;
+                if (!info.private) {
+                  out.textContent = `NG: ${info.full_name} は Public リポジトリです。結果の送信はブロックされます。Private にしてください。`;
+                  out.className = 'small error';
+                  return;
+                }
+                await c.getBranch();
+                out.textContent = `OK: ${info.full_name}@${c.target.branch}（Private${info.can_push === false ? '・書き込み権限なし' : ''}）`;
+                out.className = 'muted small';
               } catch (e) {
                 out.textContent = `NG: ${describeError(e)}`;
+                out.className = 'small error';
               }
             },
           }, '接続テスト'),
@@ -979,6 +1047,35 @@ function renderSettings() {
 
 // ---------------------------------------------------------------- history
 
+/** Explicit user decision: send an entry pinned to another repo to the current one. */
+async function retargetFlow(e) {
+  const t = currentTarget();
+  const v = await showModal({
+    title: '送信先を変更しますか？',
+    body: h('p', {}, `${formatTarget(e.target)} 向けの結果を ${formatTarget(t)} に送信します（Private リポジトリのみ送信されます）。`),
+    actions: [{ label: '変更する', value: 'yes', kind: 'primary' }, { label: 'キャンセル', value: 'no' }],
+    dismissValue: 'no',
+  });
+  if (v !== 'yes') return;
+  await retargetEntry(queueStore, e.path, t);
+  await refreshPending();
+  renderHistory();
+}
+
+/** Explicit user decision: drop an unsent result from the queue. */
+async function discardFlow(e) {
+  const v = await showModal({
+    title: 'この未送信結果を破棄しますか？',
+    body: h('p', {}, `${e.path}（送信先: ${formatTarget(e.target)}）は送信されません。端末内の履歴は残ります。`),
+    actions: [{ label: '破棄', value: 'yes', kind: 'danger' }, { label: 'キャンセル', value: 'no' }],
+    dismissValue: 'no',
+  });
+  if (v !== 'yes') return;
+  await discardEntry(queueStore, e.path);
+  await refreshPending();
+  renderHistory();
+}
+
 async function renderHistory() {
   const hist = (await historyStore.getAll()).filter((x) => x.result);
   hist.sort((a, b) => String(b.result.started_at).localeCompare(String(a.result.started_at)));
@@ -993,9 +1090,25 @@ async function renderHistory() {
             h(
               'ul',
               { class: 'plain' },
-              queue.map((e) =>
-                h('li', {}, h('code', {}, e.path.replace('results/', '')), ` — ${e.status}`, e.last_error ? h('div', { class: 'muted small' }, e.last_error) : null),
-              ),
+              queue.map((e) => {
+                const mismatch = RETRYABLE.has(e.status) && !sameTarget(e.target, currentTarget());
+                return h(
+                  'li',
+                  {},
+                  h('code', {}, e.path.replace('results/', '')),
+                  ` — ${mismatch ? '送信先不一致（送信保留）' : e.status}`,
+                  h('div', { class: 'muted small' }, `送信先: ${formatTarget(e.target)}`),
+                  e.last_error ? h('div', { class: 'muted small' }, e.last_error) : null,
+                  mismatch
+                    ? h(
+                        'div',
+                        { class: 'row-buttons' },
+                        h('button', { type: 'button', class: 'btn small', onclick: () => retargetFlow(e) }, '現在の送信先に変更'),
+                        h('button', { type: 'button', class: 'btn danger small', onclick: () => discardFlow(e) }, '破棄'),
+                      )
+                    : null,
+                );
+              }),
             ),
             h('button', { type: 'button', class: 'btn primary block', onclick: async () => { await tryFlush({ manual: true }); renderHistory(); } }, '再送する'),
           )

@@ -55,3 +55,29 @@ test('no alert()/confirm()/prompt() and no console logging in app code', () => {
     assert.doesNotMatch(src, /console\.(log|info|debug)\(/, `${f} logs to console`);
   }
 });
+
+// R1-04 / R1-07 / R1-08 wiring in the app shell (not unit-testable without a DOM / IndexedDB).
+test('app wiring: freeze check, idempotent finish, closing stale modals, atomic commit', () => {
+  const main = read('src/app/main.js');
+  const db = read('src/app/db.js');
+  // drill timers promise regular heartbeats so stop() can detect freezes
+  assert.equal((main.match(/new QuestionTimer\(\{ expectHeartbeat: true \}\)/g) || []).length, 2);
+  // finishers run once per session
+  assert.match(main, /async function finishDrill\(\) \{\s*const d = S\.drill;[\s\S]{0,120}if \(!d \|\| d\.finishing\) return;\s*d\.finishing = true;/);
+  assert.match(main, /async function finishMs\(\) \{\s*const ms = S\.ms;[\s\S]{0,80}if \(!ms \|\| ms\.finishing\) return;\s*ms\.finishing = true;/);
+  // the deadline dialog closes any open confirmation first
+  assert.match(main, /async function deadlineFlow\(\) \{[\s\S]{0,400}closeAllModals\(\);[\s\S]{0,40}const v = await showModal/);
+  assert.match(main, /if \(v === 'yes' && S\.ms === ms && !ms\.finishing\) finishMs\(\);/);
+  // queue + history + active session are written in one transaction, never separately
+  assert.match(db, /db\.transaction\(\['queue', 'history', 'kv'\], 'readwrite'\)/);
+  assert.equal((main.match(/commitFinish\(buildFinishCommit\(/g) || []).length, 2);
+  assert.doesNotMatch(main, /enqueueResult\(/);
+  assert.doesNotMatch(main, /historyStore\.put\(/);
+});
+
+test('ui: closeAllModals resolves every open modal', () => {
+  const ui = read('src/app/ui.js');
+  assert.match(ui, /export function closeAllModals\(\)/);
+  assert.match(ui, /openModals\.add\(close\)/);
+  assert.match(ui, /openModals\.delete\(close\)/);
+});

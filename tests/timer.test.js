@@ -94,3 +94,44 @@ test('cumulative pace delta and formatting', () => {
   assert.equal(formatPace(22), '+22秒 遅れ');
   assert.equal(formatPace(0.3), '±0秒 ちょうど');
 });
+
+// R1-04
+test('R1-04: freeze -> thaw -> immediate tap (before any heartbeat) excludes the gap at stop()', () => {
+  const c = clock();
+  const tm = new QuestionTimer({ now: c.now, gapMs: 5000, expectHeartbeat: true });
+  tm.start();
+  for (let i = 0; i < 8; i++) {
+    c.advance(500);
+    tm.heartbeat();
+  }
+  c.advance(300_000); // iOS froze the page silently for 5 minutes
+  const r = tm.stop(); // the thawing tap is handled before the next heartbeat
+  assert.equal(r.durationSec, 4);
+  assert.equal(r.interrupted, true);
+  assert.equal(isOvertime(r.durationSec, r.interrupted, 30), false);
+});
+
+test('R1-04: freeze right after start (no beat yet) is also excluded', () => {
+  const c = clock();
+  const tm = new QuestionTimer({ now: c.now, expectHeartbeat: true });
+  tm.start();
+  c.advance(90_000);
+  const r = tm.stop();
+  assert.equal(r.durationSec, 0);
+  assert.equal(r.interrupted, true);
+});
+
+test('R1-04: normal answers with regular heartbeats are not marked interrupted', () => {
+  const c = clock();
+  const tm = new QuestionTimer({ now: c.now, expectHeartbeat: true });
+  tm.start();
+  for (let i = 0; i < 70; i++) {
+    c.advance(500);
+    tm.heartbeat();
+  }
+  c.advance(400);
+  const r = tm.stop();
+  assert.equal(r.durationSec, 35.4);
+  assert.equal(r.interrupted, false);
+  assert.equal(isOvertime(r.durationSec, r.interrupted, 30), true);
+});

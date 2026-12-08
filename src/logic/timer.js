@@ -6,16 +6,22 @@
 // - iOS sometimes freezes a page without firing visibilitychange. `heartbeat()`
 //   (called from the UI refresh loop) treats an unexpectedly long gap between
 //   beats as a freeze: the gap is excluded and the question is marked interrupted.
+// - The same gap check also runs in stop(): a tap that thaws the page is often
+//   handled BEFORE the next heartbeat, so the freeze must be detected there too.
+//   This applies when the caller promises regular beats (`expectHeartbeat`).
 
 export const DEFAULT_GAP_MS = 5000;
 
 export class QuestionTimer {
   /**
-   * @param {{now?: () => number, gapMs?: number}} [opts]
+   * @param {{now?: () => number, gapMs?: number, expectHeartbeat?: boolean}} [opts]
+   *   expectHeartbeat: the caller calls heartbeat() more often than `gapMs`
+   *   while running, so a longer silence at stop() is a freeze.
    */
   constructor(opts = {}) {
     this.now = opts.now ?? (() => performance.now());
     this.gapMs = opts.gapMs ?? DEFAULT_GAP_MS;
+    this.expectHeartbeat = !!opts.expectHeartbeat;
     this.reset();
   }
 
@@ -81,6 +87,8 @@ export class QuestionTimer {
 
   /** Finish the question. */
   stop() {
+    // Freeze -> thaw -> immediate tap: exclude the silent gap before measuring.
+    if (this.expectHeartbeat) this.heartbeat();
     const ms = this.elapsedMs();
     const out = { durationSec: Math.round(ms / 100) / 10, interrupted: this.interrupted };
     this.running = false;

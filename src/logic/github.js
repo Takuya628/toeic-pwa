@@ -6,10 +6,16 @@
 import { base64ToUtf8, utf8ToBase64 } from './base64.js';
 
 export class GitHubError extends Error {
-  constructor(status, message) {
+  /**
+   * @param {number} status HTTP status (0 for client-side checks)
+   * @param {string} message never contains the token
+   * @param {string|null} [kind] 'repo' | 'branch' | 'public-repo' | null
+   */
+  constructor(status, message, kind = null) {
     super(message);
     this.name = 'GitHubError';
     this.status = status;
+    this.kind = kind;
   }
 }
 
@@ -19,6 +25,18 @@ export function isNetworkError(e) {
 }
 
 const encPath = (p) => String(p).split('/').map(encodeURIComponent).join('/');
+
+/** GitHub owner / repo names are case-insensitive, branch names are not. */
+export function sameTarget(a, b) {
+  if (!a || !b) return false;
+  return (
+    String(a.owner).toLowerCase() === String(b.owner).toLowerCase() &&
+    String(a.repo).toLowerCase() === String(b.repo).toLowerCase() &&
+    String(a.branch) === String(b.branch)
+  );
+}
+
+export const formatTarget = (t) => (t ? `${t.owner}/${t.repo}@${t.branch}` : '（送信先未記録）');
 
 export function createGitHubClient({ owner, repo, branch = 'main', token, fetch: f = globalThis.fetch, baseUrl = 'https://api.github.com' }) {
   if (!owner || !repo) throw new Error('owner / repo are required');
@@ -51,34 +69,82 @@ export function createGitHubClient({ owner, repo, branch = 'main', token, fetch:
   const contentsUrl = (path, withRef = true) =>
     `${repoBase}/contents/${encPath(path)}${withRef ? `?ref=${encodeURIComponent(branch)}` : ''}`;
 
+  async function getRepo() {
+    let j;
+    try {
+      j = await request('GET', repoBase);
+    } catch (e) {
+      if (e instanceof GitHubError && e.status === 404) {
+        throw new GitHubError(404, 'GitHub repository not found or not accessible', 'repo');
+      }
+      throw e;
+    }
+    return {
+      full_name: j.full_name,
+      private: j.private === true,
+      default_branch: j.default_branch,
+      can_push: j.permissions ? !!j.permissions.push : null,
+    };
+  }
+
   return {
-    /** GET /repos/{owner}/{repo} */
-    async testConnection() {
-      const j = await request('GET', repoBase);
-      return {
-        full_name: j.full_name,
-        private: !!j.private,
-        default_branch: j.default_branch,
-        can_push: j.permissions ? !!j.permissions.push : null,
-      };
+    /** The destination this client reads from / writes to. */
+    target: Object.freeze({ owner, repo, branch }),
+
+    /** GET /repos/{owner}/{repo}. 404 -> GitHubError kind 'repo'. */
+    getRepo,
+    testConnection: getRepo,
+
+    /**
+     * Throws unless the repository is reachable AND private.
+     * Used as a hard gate before any upload.
+     */
+    async assertPrivateRepo() {
+      const info = await getRepo();
+      if (info.private !== true) {
+        throw new GitHubError(0, 'Refusing to use a public repository', 'public-repo');
+      }
+      return info;
     },
 
-    /** List a directory. Missing directory -> []. */
-    async listDir(path) {
+    /** GET /repos/{owner}/{repo}/branches/{branch}. 404 -> GitHubError kind 'branch'. */
+    async getBranch() {
+      let j;
       try {
-        const j = await request('GET', contentsUrl(path));
-        return Array.isArray(j) ? j.map(({ name, path: p, sha, size, type }) => ({ name, path: p, sha, size, type })) : [];
+        j = await request('GET', `${repoBase}/branches/${encPath(branch)}`);
       } catch (e) {
-        if (e instanceof GitHubError && e.status === 404) return [];
+        if (e instanceof GitHubError && e.status === 404) {
+          throw new GitHubError(404, 'GitHub branch not found', 'branch');
+        }
         throw e;
       }
+      const commit = (j && j.commit) || {};
+      const treeSha = commit.commit && commit.commit.tree ? commit.commit.tree.sha : null;
+      return { name: j.name, commitSha: commit.sha || null, treeSha: treeSha || commit.sha || null };
     },
 
-    /** Read a UTF-8 text file. Returns {text, sha} or null when it does not exist. */
+    /**
+     * Whole-repository listing via the Git Trees API (no 1,000 entries per
+     * directory limit). `truncated` is true when GitHub cut the listing short.
+     */
+    async getTree(treeSha) {
+      const j = await request('GET', `${repoBase}/git/trees/${encodeURIComponent(treeSha)}?recursive=1`);
+      const entries = Array.isArray(j && j.tree)
+        ? j.tree.map(({ path, type, sha, size }) => ({ path, type, sha, size }))
+        : [];
+      return { entries, truncated: !!(j && j.truncated) };
+    },
+
+    /**
+     * Read a UTF-8 text file. Returns {text, sha} or null when it does not exist.
+     * The first request uses the `object` media type, which (unlike the default
+     * one) also answers for 1-100 MB files - with an empty `content` - so we can
+     * then fetch the body with the `raw` media type.
+     */
     async getFile(path) {
       let j;
       try {
-        j = await request('GET', contentsUrl(path));
+        j = await request('GET', contentsUrl(path), { accept: 'application/vnd.github.object+json' });
       } catch (e) {
         if (e instanceof GitHubError && e.status === 404) return null;
         throw e;
@@ -86,7 +152,7 @@ export function createGitHubClient({ owner, repo, branch = 'main', token, fetch:
       if (j.encoding === 'base64' && typeof j.content === 'string' && (j.content || j.size === 0)) {
         return { text: base64ToUtf8(j.content), sha: j.sha };
       }
-      // Files > 1 MB come back with encoding "none": fetch the raw body instead.
+      // Files > 1 MB come back with encoding "none" and empty content: fetch the raw body.
       const text = await request('GET', contentsUrl(path), { accept: 'application/vnd.github.raw+json' });
       return { text, sha: j.sha };
     },

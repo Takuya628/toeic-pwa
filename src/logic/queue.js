@@ -8,7 +8,18 @@
 //                       -> pending  (offline / network error: retried later)
 //                       -> failed   (HTTP error: retried later, error kept)
 //                       -> conflict (a DIFFERENT file already exists at the path; never overwritten)
-// Entries left in `sending` (app killed mid-upload) are treated as pending.
+// Entries left in `sending` by a dead run (app killed mid-upload) are reset to
+// `pending` at the start of the next run.
+//
+// Claiming (no stale writes):
+//   The batch list is only a hint. Right before each PUT the entry is re-read
+//   from storage and, in ONE atomic read-modify-write (`store.update`), checked
+//   to still exist, still be retryable and still be pinned to this run's target,
+//   and moved to `sending` with a fresh `claim_id`. Deleted / re-targeted
+//   entries are skipped. Every later status change again re-reads the record
+//   and only applies while it is still OUR claim, so a deleted entry is never
+//   resurrected. While an entry is `sending`, discardEntry() / retargetEntry()
+//   refuse to touch it (reason 'sending').
 //
 // Destination pinning:
 //   Each entry records the {owner, repo, branch} that was configured when the
@@ -32,10 +43,22 @@ import { resultPath } from './ids.js';
 export const RETRYABLE = new Set(['pending', 'sending', 'failed']);
 const HARD_STOPS = new Set(['offline', 'auth', 'no-client', 'public-repo', 'repo']);
 
-/** Simple Map-backed store with the same async interface as the IndexedDB store. */
+/**
+ * Simple Map-backed store with the same async interface as the IndexedDB store.
+ * `update(key, fn)` is the atomic read-modify-write primitive: `fn(current)`
+ * runs synchronously on the latest record (or undefined) and returns
+ * `{put?: entry, del?: true, result?: any}`; update() resolves with `result`.
+ */
 export function createMemoryStore() {
   const m = new Map();
   return {
+    async update(path, fn) {
+      const cur = m.get(path);
+      const d = fn(cur ? structuredClone(cur) : undefined) || {};
+      if (d.del) m.delete(path);
+      else if (d.put !== undefined) m.set(path, structuredClone(d.put));
+      return d.result;
+    },
     async get(path) {
       const v = m.get(path);
       return v ? structuredClone(v) : undefined;
@@ -107,24 +130,47 @@ export async function pendingCount(store) {
   return (await store.getAll()).filter((e) => RETRYABLE.has(e.status)).length;
 }
 
-/** User action: permanently drop an unsent entry (never touches sent ones). */
-export async function discardEntry(store, path) {
-  const e = await store.get(path);
-  if (!e || e.status === 'sent') return false;
-  await store.delete(path);
-  return true;
+/** Paths claimed (status `sending`) by the upload run in THIS process. */
+const activeClaims = new Set();
+let claimSeq = 0;
+
+/** True while this process is uploading the entry. */
+export function isSending(path) {
+  return activeClaims.has(path);
 }
 
-/** User action: explicitly move an unsent entry to a new destination. */
+/**
+ * User action: permanently drop an unsent entry (never touches sent ones,
+ * never one that is being uploaded).
+ * @returns {Promise<{ok:boolean, reason:null|'missing'|'sent'|'sending'}>}
+ */
+export async function discardEntry(store, path) {
+  if (activeClaims.has(path)) return { ok: false, reason: 'sending' };
+  return store.update(path, (e) => {
+    if (!e) return { result: { ok: false, reason: 'missing' } };
+    if (e.status === 'sent') return { result: { ok: false, reason: 'sent' } };
+    if (e.status === 'sending') return { result: { ok: false, reason: 'sending' } };
+    return { del: true, result: { ok: true, reason: null } };
+  });
+}
+
+/**
+ * User action: explicitly move an unsent entry to a new destination
+ * (refused while it is being uploaded).
+ * @returns {Promise<{ok:boolean, reason:null|'missing'|'sent'|'sending'|'not-retryable'}>}
+ */
 export async function retargetEntry(store, path, target, now = Date.now()) {
-  const e = await store.get(path);
-  if (!e || !RETRYABLE.has(e.status)) return false;
-  e.target = pinTarget(target);
-  e.status = 'pending';
-  e.last_error = null;
-  e.updated_ms = now;
-  await store.put(e);
-  return true;
+  const pinned = pinTarget(target);
+  if (activeClaims.has(path)) return { ok: false, reason: 'sending' };
+  return store.update(path, (e) => {
+    if (!e) return { result: { ok: false, reason: 'missing' } };
+    if (e.status === 'sending') return { result: { ok: false, reason: 'sending' } };
+    if (!RETRYABLE.has(e.status)) return { result: { ok: false, reason: e.status === 'sent' ? 'sent' : 'not-retryable' } };
+    return {
+      put: { ...e, target: pinned, status: 'pending', last_error: null, updated_ms: now },
+      result: { ok: true, reason: null },
+    };
+  });
 }
 
 /** Key-order independent JSON form, so formatting differences don't matter. */
@@ -188,9 +234,22 @@ export function flushQueue(p) {
   return flushing;
 }
 
+/** Reset `sending` entries no live run in this process owns (app was killed). */
+async function recoverStale(store, now) {
+  for (const e of await store.getAll()) {
+    if (e.status !== 'sending' || activeClaims.has(e.path)) continue;
+    await store.update(e.path, (cur) =>
+      cur && cur.status === 'sending' && !activeClaims.has(cur.path)
+        ? { put: { ...cur, status: 'pending', claim_id: null, updated_ms: now() } }
+        : null,
+    );
+  }
+}
+
 async function runFlush({ store, client, online = true, now = () => Date.now() }) {
   const out = emptyOut();
   const target = client ? client.target : null;
+  await recoverStale(store, now);
   const retryable = async () => (await store.getAll()).filter((e) => RETRYABLE.has(e.status));
   const finish = async () => {
     const left = await retryable();
@@ -229,7 +288,7 @@ async function runFlush({ store, client, online = true, now = () => Date.now() }
   while (batch.length && !out.stopped) {
     for (const entry of batch) {
       attempted.add(entry.path);
-      const stop = await sendOne(store, client, entry, out, now);
+      const stop = await sendOne(store, client, entry.path, out, now);
       if (stop) {
         out.stopped = stop;
         break;
@@ -240,57 +299,87 @@ async function runFlush({ store, client, online = true, now = () => Date.now() }
   return finish();
 }
 
+/**
+ * Atomically claim `path` for upload: re-read the latest record and move it to
+ * `sending` only if it still exists, is retryable and is pinned to `target`.
+ * Returns the claimed entry, or null when it must be skipped.
+ */
+async function claim(store, path, target, now) {
+  if (activeClaims.has(path)) return null;
+  const claimId = `${Date.now().toString(36)}-${++claimSeq}`;
+  const claimed = await store.update(path, (cur) => {
+    if (!cur || !RETRYABLE.has(cur.status) || cur.status === 'sending') return null;
+    if (!sameTarget(cur.target, target)) return null;
+    const next = { ...cur, status: 'sending', attempts: (cur.attempts || 0) + 1, claim_id: claimId, updated_ms: now() };
+    return { put: next, result: next };
+  });
+  if (claimed) activeClaims.add(path);
+  return claimed || null;
+}
+
+/**
+ * Apply `patch` only while the stored record is still our claim
+ * (same path, `sending`, same claim_id). Never re-creates a deleted entry.
+ */
+function settle(store, entry, patch) {
+  return store.update(entry.path, (cur) => {
+    if (!cur || cur.status !== 'sending' || cur.claim_id !== entry.claim_id) return { result: false };
+    return { put: { ...cur, ...patch, claim_id: null }, result: true };
+  });
+}
+
 /** Upload one entry. Returns a stop reason or null. */
-async function sendOne(store, client, entry, out, now) {
-  entry.status = 'sending';
-  entry.attempts += 1;
-  entry.updated_ms = now();
-  await store.put(entry);
+async function sendOne(store, client, path, out, now) {
+  const entry = await claim(store, path, client.target, now);
+  if (!entry) return null; // deleted, re-targeted or no longer retryable: skip
   try {
-    await client.putFile(entry.path, entry.body, `result: ${entry.mode} ${entry.session_id}`);
-    await markSent(store, entry, now);
-    out.sent++;
-    return null;
-  } catch (e) {
-    if (isNetworkError(e)) {
-      entry.status = 'pending';
-      entry.last_error = 'offline';
-      entry.updated_ms = now();
-      await store.put(entry);
-      return 'offline';
-    }
-    if (e.status === 409 || e.status === 422) {
-      let remote = null;
-      try {
-        remote = await client.getFile(entry.path);
-      } catch {
-        remote = undefined; // unknown: retry later
-      }
-      if (remote && sameContent(remote.text, entry.body)) {
-        await markSent(store, entry, now);
-        out.sent++;
-        return null;
-      }
-      entry.status = remote ? 'conflict' : 'failed';
-      entry.last_error = remote
-        ? 'conflict: a different file already exists at this path (not overwritten)'
-        : String(e.message || e).slice(0, 300);
-    } else {
-      entry.status = 'failed';
-      entry.last_error = String(e.message || e).slice(0, 300);
-    }
-    entry.updated_ms = now();
-    await store.put(entry);
-    out.failed++;
-    if (e.status === 401 || e.status === 403) return 'auth';
-    return null;
+    return await upload(store, client, entry, out, now);
+  } finally {
+    activeClaims.delete(path);
   }
 }
 
+async function upload(store, client, entry, out, now) {
+  const fail = async (status, message) => {
+    await settle(store, entry, { status, last_error: String(message).slice(0, 300), updated_ms: now() });
+  };
+  // Same stop rules for the PUT and for the 409/422 reconciliation GET.
+  const stopFor = async (e) => {
+    if (isNetworkError(e)) {
+      await settle(store, entry, { status: 'pending', last_error: 'offline', updated_ms: now() });
+      return 'offline';
+    }
+    await fail('failed', e.message || e);
+    out.failed++;
+    return e.status === 401 || e.status === 403 ? 'auth' : null;
+  };
+  try {
+    await client.putFile(entry.path, entry.body, `result: ${entry.mode} ${entry.session_id}`);
+  } catch (e) {
+    if (isNetworkError(e) || (e.status !== 409 && e.status !== 422)) return stopFor(e);
+    // 409/422: something is already stored at this path. Read it back.
+    let remote;
+    try {
+      remote = await client.getFile(entry.path);
+    } catch (e2) {
+      return stopFor(e2); // 401/403 -> 'auth', network -> 'offline': stop the run
+    }
+    if (remote && sameContent(remote.text, entry.body)) {
+      await markSent(store, entry, now);
+      out.sent++;
+      return null;
+    }
+    if (remote) await fail('conflict', 'conflict: a different file already exists at this path (not overwritten)');
+    else await fail('failed', e.message || e);
+    out.failed++;
+    return null;
+  }
+  await markSent(store, entry, now);
+  out.sent++;
+  return null;
+}
+
 async function markSent(store, entry, now) {
-  entry.status = 'sent';
-  entry.last_error = null;
-  entry.sent_ms = now();
-  entry.updated_ms = entry.sent_ms;
-  await store.put(entry);
+  const t = now();
+  await settle(store, entry, { status: 'sent', last_error: null, sent_ms: t, updated_ms: t });
 }

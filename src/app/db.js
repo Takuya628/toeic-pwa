@@ -50,6 +50,35 @@ export function objectStore(name) {
     getAll: () => run(name, 'readonly', (s) => s.getAll()),
     getAllKeys: () => run(name, 'readonly', (s) => s.getAllKeys()),
     delete: (key) => run(name, 'readwrite', (s) => s.delete(key)),
+    /**
+     * Atomic read-modify-write in ONE readwrite transaction (see the store
+     * contract in logic/queue.js): `fn(current)` runs synchronously on the
+     * latest record and returns {put?, del?, result}; resolves with `result`.
+     */
+    update: (key, fn) =>
+      open().then(
+        (db) =>
+          new Promise((resolve, reject) => {
+            const tx = db.transaction(name, 'readwrite');
+            const s = tx.objectStore(name);
+            let out;
+            const g = s.get(key);
+            g.onsuccess = () => {
+              try {
+                const d = fn(g.result) || {};
+                out = d.result;
+                if (d.del) s.delete(key);
+                else if (d.put !== undefined) s.put(d.put);
+              } catch (e) {
+                reject(e);
+                tx.abort();
+              }
+            };
+            tx.oncomplete = () => resolve(out);
+            tx.onerror = () => reject(tx.error);
+            tx.onabort = () => reject(tx.error);
+          }),
+      ),
   };
 }
 
@@ -75,6 +104,34 @@ export function commitFinish({ queue, history, kvDelete }) {
         };
         tx.objectStore('history').put(history);
         if (kvDelete) tx.objectStore('kv').delete(kvDelete);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error);
+      }),
+  );
+}
+
+/**
+ * Atomically apply a finished repository sync (see logic/repo-sync.js):
+ * every kv value (bank / keys / last_sync) and every newly downloaded result
+ * is written in ONE readwrite transaction over ['kv', 'history'], so a crash
+ * or error leaves the previous cache completely untouched. History is
+ * append-only: a record that already exists (e.g. a local one) is kept.
+ */
+export function commitSync({ kv: kvValues = {}, history = [] }) {
+  return open().then(
+    (db) =>
+      new Promise((resolve, reject) => {
+        const tx = db.transaction(['kv', 'history'], 'readwrite');
+        const k = tx.objectStore('kv');
+        for (const [key, value] of Object.entries(kvValues)) k.put(value, key);
+        const hs = tx.objectStore('history');
+        for (const rec of history) {
+          const existing = hs.get(rec.path);
+          existing.onsuccess = () => {
+            if (!existing.result) hs.put(rec);
+          };
+        }
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
         tx.onabort = () => reject(tx.error);

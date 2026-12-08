@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createGitHubClient } from '../src/logic/github.js';
 import {
   createMemoryStore, enqueueResult, flushQueue, pendingCount, discardEntry, retargetEntry,
-  buildFinishCommit, sameContent, serializeResult,
+  buildFinishCommit, sameContent, serializeResult, isSending,
 } from '../src/logic/queue.js';
 import { mockGitHub } from './helpers/mock-github.js';
 
@@ -199,14 +199,15 @@ test('R1-01: legacy entries without a pinned target are held as mismatched', asy
 test('R1-01: explicit retarget / discard of mismatched entries', async () => {
   await enqueue('s-1', { owner: 'x', repo: 'old', branch: 'main' });
   await enqueue('s-2', { owner: 'x', repo: 'old', branch: 'main' });
-  assert.equal(await retargetEntry(store, 'results/2026-12-08-s-1.json', TARGET), true);
-  assert.equal(await discardEntry(store, 'results/2026-12-08-s-2.json'), true);
+  assert.deepEqual(await retargetEntry(store, 'results/2026-12-08-s-1.json', TARGET), { ok: true, reason: null });
+  assert.deepEqual(await discardEntry(store, 'results/2026-12-08-s-2.json'), { ok: true, reason: null });
   const r = await flushQueue({ store, client, online: true });
   assert.deepEqual(r, { sent: 1, failed: 0, remaining: 0, mismatched: 0, stopped: null });
   assert.equal(await store.get('results/2026-12-08-s-2.json'), undefined);
   // sent entries cannot be discarded or retargeted
-  assert.equal(await discardEntry(store, 'results/2026-12-08-s-1.json'), false);
-  assert.equal(await retargetEntry(store, 'results/2026-12-08-s-1.json', TARGET), false);
+  assert.deepEqual(await discardEntry(store, 'results/2026-12-08-s-1.json'), { ok: false, reason: 'sent' });
+  assert.deepEqual(await retargetEntry(store, 'results/2026-12-08-s-1.json', TARGET), { ok: false, reason: 'sent' });
+  assert.deepEqual(await discardEntry(store, 'results/nope.json'), { ok: false, reason: 'missing' });
 });
 
 test('R1-01: a public repository is a HARD block, nothing is uploaded', async () => {
@@ -293,4 +294,126 @@ test('R1-08: buildFinishCommit bundles queue entry + history + active-session re
   assert.deepEqual(c.history, { path: c.queue.path, sha: null, result: res, local: true });
   assert.equal(c.kvDelete, 'active_drill');
   assert.throws(() => buildFinishCommit(res, { activeKey: 'active_drill' }), /target/);
+});
+
+// R2-01: a slow upload + settings switch A -> B + discard / re-target of later entries
+const TARGET_B = { owner: 'Takuya628', repo: 'toeic-data-b', branch: 'main' };
+const P = (id) => `results/2026-12-08-${id}.json`;
+
+function slowPutClient() {
+  let release;
+  const gate = new Promise((r) => (release = r));
+  let started;
+  const inFlight = new Promise((r) => (started = r));
+  const slow = createGitHubClient({
+    ...TARGET, token: TOKEN,
+    fetch: async (url, init = {}) => {
+      if (init.method === 'PUT' && url.includes(P('s-1'))) {
+        started();
+        await gate;
+      }
+      return gh.fetch(url, init);
+    },
+  });
+  return { slow, release, inFlight };
+}
+
+test('R2-01: entries discarded / re-targeted during a slow upload are never sent to the old target nor revived', async () => {
+  await enqueue('s-1');
+  await enqueue('s-2');
+  await enqueue('s-3');
+  await enqueue('s-4');
+  const { slow, release, inFlight } = slowPutClient();
+  const run = flushQueue({ store, client: slow, online: true });
+  await inFlight; // s-1 PUT is on the wire; the run already listed s-2..s-4 for target A
+  // the entry being uploaded is protected
+  assert.equal((await store.get(P('s-1'))).status, 'sending');
+  assert.equal(isSending(P('s-1')), true);
+  assert.deepEqual(await discardEntry(store, P('s-1')), { ok: false, reason: 'sending' });
+  assert.deepEqual(await retargetEntry(store, P('s-1'), TARGET_B), { ok: false, reason: 'sending' });
+  // user switched settings to B and, in the history screen, drops s-2 and re-targets s-3
+  assert.deepEqual(await discardEntry(store, P('s-2')), { ok: true, reason: null });
+  assert.deepEqual(await retargetEntry(store, P('s-3'), TARGET_B), { ok: true, reason: null });
+  release();
+  const r = await run;
+  assert.equal(r.sent, 2); // s-1 and s-4 only
+  assert.deepEqual(gh.puts().map((c) => new URL(c.url).pathname.split('/').pop()).sort(), ['2026-12-08-s-1.json', '2026-12-08-s-4.json']);
+  assert.ok(!gh.files.has(P('s-2')) && !gh.files.has(P('s-3')), 'nothing sent to the old target A');
+  assert.equal(await store.get(P('s-2')), undefined, 'discarded entry is not resurrected');
+  const s3 = await store.get(P('s-3'));
+  assert.deepEqual(s3.target, TARGET_B);
+  assert.equal(s3.status, 'pending');
+  assert.equal(s3.attempts, 0);
+  assert.equal((await store.get(P('s-1'))).status, 'sent');
+  assert.equal(isSending(P('s-1')), false);
+  assert.equal(r.mismatched, 1);
+});
+
+test('R2-01: deleting the entry being uploaded from storage directly does not revive it', async () => {
+  await enqueue('s-1');
+  const { slow, release, inFlight } = slowPutClient();
+  const run = flushQueue({ store, client: slow, online: true });
+  await inFlight;
+  await store.delete(P('s-1')); // e.g. another tab / devtools
+  release();
+  const r = await run;
+  assert.equal(await store.get(P('s-1')), undefined);
+  assert.equal(r.remaining, 0);
+});
+
+test('R2-01: a stale "sending" entry left by a killed app is recovered on the next run (any target)', async () => {
+  const e = await enqueue('s-1', TARGET_B);
+  await store.put({ ...e, status: 'sending', claim_id: 'dead' });
+  assert.deepEqual(await discardEntry(store, P('s-1')), { ok: false, reason: 'sending' });
+  const r = await flushQueue({ store, client: null });
+  assert.equal(r.stopped, 'no-client');
+  assert.equal((await store.get(P('s-1'))).status, 'pending');
+  assert.deepEqual(await discardEntry(store, P('s-1')), { ok: true, reason: null });
+});
+
+// R1-05 (round 2): the 409/422 reconciliation GET obeys the same stop rules as the PUT
+for (const [name, breakGet, stopped, status] of [
+  ['401', () => new Response('{"message":"Bad credentials"}', { status: 401 }), 'auth', 'failed'],
+  ['403', () => new Response('{"message":"Forbidden"}', { status: 403 }), 'auth', 'failed'],
+  ['network error', () => { throw new TypeError('Failed to fetch'); }, 'offline', 'pending'],
+]) {
+  test(`R1-05: ${name} on the 409/422 reconciliation GET stops the run (no further PUT)`, async () => {
+    gh.files.set(P('s-1'), serializeResult(mkResult('s-1'))); // -> PUT answers 422
+    await enqueue('s-1');
+    await enqueue('s-2');
+    await enqueue('s-3');
+    const c = createGitHubClient({
+      ...TARGET, token: TOKEN,
+      fetch: async (url, init = {}) => {
+        if (init.method !== 'PUT' && url.includes('/contents/')) return breakGet();
+        return gh.fetch(url, init);
+      },
+    });
+    const r = await flushQueue({ store, client: c, online: true });
+    assert.equal(r.stopped, stopped);
+    assert.equal(gh.puts().length, 1, 'no PUT after the failed reconciliation');
+    assert.ok(gh.puts()[0].url.includes(P('s-1')));
+    const s1 = await store.get(P('s-1'));
+    assert.equal(s1.status, status);
+    assert.ok(!String(s1.last_error).includes(TOKEN));
+    assert.equal((await store.get(P('s-2'))).status, 'pending');
+    assert.equal((await store.get(P('s-2'))).attempts, 0);
+    assert.equal((await store.get(P('s-3'))).attempts, 0);
+    assert.equal(r.remaining, 3);
+  });
+}
+
+test('R1-05: a 5xx on the reconciliation GET marks the entry failed but the run continues', async () => {
+  gh.files.set(P('s-1'), serializeResult(mkResult('s-1')));
+  await enqueue('s-1');
+  await enqueue('s-2');
+  const c = createGitHubClient({
+    ...TARGET, token: TOKEN,
+    fetch: async (url, init = {}) =>
+      init.method !== 'PUT' && url.includes('/contents/') ? new Response('{"message":"boom"}', { status: 502 }) : gh.fetch(url, init),
+  });
+  const r = await flushQueue({ store, client: c, online: true });
+  assert.equal(r.stopped, null);
+  assert.equal(r.sent, 1);
+  assert.equal((await store.get(P('s-1'))).status, 'failed');
 });

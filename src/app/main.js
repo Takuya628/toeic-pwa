@@ -4,7 +4,7 @@ import { createGitHubClient, GitHubError, sameTarget, formatTarget } from '../lo
 import { buildDrillSet, buildDrillResult, bankRunway, DEFAULT_DRILL_CONFIG, MAX_REVIEW } from '../logic/drill.js';
 import { QuestionTimer, paceDeltaSec, formatPace } from '../logic/timer.js';
 import { makeSessionId, toLocalIso } from '../logic/ids.js';
-import { buildFinishCommit, flushQueue, pendingCount, discardEntry, retargetEntry, RETRYABLE } from '../logic/queue.js';
+import { buildFinishCommit, flushQueue, pendingCount, discardEntry, retargetEntry, isSending, RETRYABLE } from '../logic/queue.js';
 import {
   PRESETS, CHOICES, createMarksheet, markAnswer, toggleUnsure, checkDeadline, enterOvertime,
   finishMarksheet, buildMarksheetResult, recordCheckpoint, noteHidden, remainingSec, elapsedSec,
@@ -384,6 +384,8 @@ function updateDrillHud() {
 }
 
 let answering = false;
+/** Pending 120 ms "next question / finish" timer of the current drill. */
+let drillAdvanceTimer = null;
 async function answerDrill(choice, btn) {
   const d = S.drill;
   if (!d || answering) return;
@@ -401,8 +403,14 @@ async function answerDrill(choice, btn) {
   });
   d.unsure = false;
   await persistDrill();
-  setTimeout(() => {
+  // Pinned to this session: if it was quit / discarded / finished meanwhile,
+  // the callback does nothing (quitDrill also clears it on discard).
+  const sid = d.session_id;
+  clearTimeout(drillAdvanceTimer);
+  drillAdvanceTimer = setTimeout(() => {
+    drillAdvanceTimer = null;
     answering = false;
+    if (!drillLive(d, sid)) return;
     if (d.records.length >= d.questions.length) finishDrill();
     else {
       renderDrill();
@@ -411,8 +419,15 @@ async function answerDrill(choice, btn) {
   }, 120);
 }
 
+/** True while `d` (session `sid`) is still the running, unfinished drill. */
+function drillLive(d, sid) {
+  return !!d && S.drill === d && d.session_id === sid && !d.finishing;
+}
+
 async function quitDrill() {
   const d = S.drill;
+  if (!d || d.finishing) return;
+  const sid = d.session_id;
   d.timer.pause();
   const v = await showModal({
     title: '演習を中断しますか？',
@@ -424,11 +439,18 @@ async function quitDrill() {
     ].filter(Boolean),
     dismissValue: 'continue',
   });
+  // The drill may have auto-finished (last answer's 120 ms timer) or been
+  // replaced while the dialog was open: then this stale choice does nothing.
+  if (v === MODAL_CLOSED || !drillLive(d, sid)) return;
   if (v === 'continue') {
     d.timer.resume();
     return;
   }
   if (v === 'save') return finishDrill();
+  // Discard: cancel a pending advance / auto-finish of this session first.
+  clearTimeout(drillAdvanceTimer);
+  drillAdvanceTimer = null;
+  answering = false;
   S.drill = null;
   await kv.del('active_drill');
   renderHome();
@@ -439,6 +461,8 @@ async function finishDrill() {
   // Run at most once per session (answer timeout + "save" can both land here).
   if (!d || d.finishing) return;
   d.finishing = true;
+  // A still-open "中断" confirmation must not outlive the session.
+  closeAllModals();
   stopTick();
   const byId = new Map(d.questions.map((q) => [q.source_id, q]));
   const now = Date.now();
@@ -1048,7 +1072,17 @@ function renderSettings() {
 // ---------------------------------------------------------------- history
 
 /** Explicit user decision: send an entry pinned to another repo to the current one. */
+const SENDING_MSG = 'この結果は送信処理中のため変更できません。送信完了後にもう一度お試しください';
+
+/** Latest stored state of a queue entry is `sending` (being uploaded). */
+async function entryBusy(path) {
+  if (isSending(path)) return true;
+  const cur = await queueStore.get(path);
+  return !!cur && cur.status === 'sending';
+}
+
 async function retargetFlow(e) {
+  if (await entryBusy(e.path)) return toast(SENDING_MSG, 4000);
   const t = currentTarget();
   const v = await showModal({
     title: '送信先を変更しますか？',
@@ -1057,13 +1091,16 @@ async function retargetFlow(e) {
     dismissValue: 'no',
   });
   if (v !== 'yes') return;
-  await retargetEntry(queueStore, e.path, t);
+  // Re-checked atomically in storage: refused while the entry is `sending`.
+  const r = await retargetEntry(queueStore, e.path, t);
+  if (!r.ok) toast(r.reason === 'sending' ? SENDING_MSG : 'この結果は変更できませんでした（状態が変わりました）', 4000);
   await refreshPending();
   renderHistory();
 }
 
 /** Explicit user decision: drop an unsent result from the queue. */
 async function discardFlow(e) {
+  if (await entryBusy(e.path)) return toast(SENDING_MSG, 4000);
   const v = await showModal({
     title: 'この未送信結果を破棄しますか？',
     body: h('p', {}, `${e.path}（送信先: ${formatTarget(e.target)}）は送信されません。端末内の履歴は残ります。`),
@@ -1071,7 +1108,8 @@ async function discardFlow(e) {
     dismissValue: 'no',
   });
   if (v !== 'yes') return;
-  await discardEntry(queueStore, e.path);
+  const r = await discardEntry(queueStore, e.path);
+  if (!r.ok) toast(r.reason === 'sending' ? SENDING_MSG : 'この結果は破棄できませんでした（状態が変わりました）', 4000);
   await refreshPending();
   renderHistory();
 }

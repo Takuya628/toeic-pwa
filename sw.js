@@ -4,7 +4,7 @@
 //   so private bank data / tokens never end up in Cache Storage.
 // Paths are relative to this file, so the app works under /toeic-pwa/.
 
-const VERSION = 'v2';
+const VERSION = 'v3';
 const CACHE = `toeic-pwa-${VERSION}`;
 const SHELL = [
   './',

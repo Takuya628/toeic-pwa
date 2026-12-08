@@ -81,3 +81,45 @@ test('ui: closeAllModals resolves every open modal', () => {
   assert.match(ui, /openModals\.add\(close\)/);
   assert.match(ui, /openModals\.delete\(close\)/);
 });
+
+// R1-07 (round 2): last-answer auto-finish vs. the "中断" confirmation
+test('R1-07: auto-finish timer and quit dialog are pinned to one live session', () => {
+  const main = read('src/app/main.js');
+  // finishDrill closes any confirmation still open
+  assert.match(main, /async function finishDrill\(\) \{[\s\S]{0,200}d\.finishing = true;\s*(\/\/[^\n]*\n\s*)?closeAllModals\(\);/);
+  // the 120 ms timer captures the session and is a no-op once it was quit / finished
+  assert.match(main, /const sid = d\.session_id;\s*clearTimeout\(drillAdvanceTimer\);\s*drillAdvanceTimer = setTimeout\(\(\) => \{\s*drillAdvanceTimer = null;\s*answering = false;\s*if \(!drillLive\(d, sid\)\) return;/);
+  assert.match(main, /function drillLive\(d, sid\) \{\s*return !!d && S\.drill === d && d\.session_id === sid && !d\.finishing;/);
+  // the dialog result is ignored when the session already ended; discard cancels the timer
+  const quit = main.slice(main.indexOf('async function quitDrill()'), main.indexOf('async function finishDrill()'));
+  assert.match(quit, /if \(!d \|\| d\.finishing\) return;/);
+  assert.match(quit, /if \(v === MODAL_CLOSED \|\| !drillLive\(d, sid\)\) return;[\s\S]*if \(v === 'continue'\)/);
+  assert.match(quit, /clearTimeout\(drillAdvanceTimer\);[\s\S]{0,80}S\.drill = null;/);
+  assert.equal((main.match(/setTimeout\(/g) || []).length, 1, 'only the pinned drill timer');
+});
+
+// R1-02 (round 2): the sync is applied in ONE IndexedDB transaction
+test('R1-02: sync writes go through a single kv+history transaction', () => {
+  const db = read('src/app/db.js');
+  const sync = read('src/app/sync.js');
+  const logic = read('src/logic/repo-sync.js');
+  assert.match(db, /export function commitSync\(/);
+  assert.match(db, /db\.transaction\(\['kv', 'history'\], 'readwrite'\)/);
+  assert.match(sync, /syncRepo\(\{ client, kv, history: historyStore, commit: commitSync \}\)/);
+  assert.doesNotMatch(logic, /\bkv\.set\(|history\.put\(/);
+  assert.equal((logic.match(/await commit\(/g) || []).length, 1);
+});
+
+// R2-01: the history screen never edits an entry that is being uploaded
+test('R2-01: history discard / retarget refuse entries in "sending"', () => {
+  const main = read('src/app/main.js');
+  const db = read('src/app/db.js');
+  for (const fn of ['retargetFlow', 'discardFlow']) {
+    const body = main.slice(main.indexOf(`async function ${fn}(`));
+    assert.match(body, /^async function \w+\(e\) \{\s*if \(await entryBusy\(e\.path\)\) return toast\(SENDING_MSG/);
+  }
+  assert.match(main, /r\.reason === 'sending' \? SENDING_MSG/);
+  assert.doesNotMatch(main, /queueStore\.(put|delete)\(/);
+  // the IndexedDB store offers the atomic read-modify-write used for claims
+  assert.match(db, /update: \(key, fn\) =>[\s\S]{0,200}db\.transaction\(name, 'readwrite'\)/);
+});

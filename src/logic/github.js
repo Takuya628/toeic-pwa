@@ -66,8 +66,9 @@ export function createGitHubClient({ owner, repo, branch = 'main', token, fetch:
     return accept.includes('raw') ? res.text() : res.json();
   }
 
-  const contentsUrl = (path, withRef = true) =>
-    `${repoBase}/contents/${encPath(path)}${withRef ? `?ref=${encodeURIComponent(branch)}` : ''}`;
+  /** `ref`: branch name by default, `false` for none, or a commit SHA to pin the read. */
+  const contentsUrl = (path, ref = branch) =>
+    `${repoBase}/contents/${encPath(path)}${ref ? `?ref=${encodeURIComponent(ref)}` : ''}`;
 
   async function getRepo() {
     let j;
@@ -140,11 +141,14 @@ export function createGitHubClient({ owner, repo, branch = 'main', token, fetch:
      * The first request uses the `object` media type, which (unlike the default
      * one) also answers for 1-100 MB files - with an empty `content` - so we can
      * then fetch the body with the `raw` media type.
+     * `opts.ref` pins BOTH requests to one commit SHA (default: the branch),
+     * so the metadata (sha) and the body always come from the same snapshot.
      */
-    async getFile(path) {
+    async getFile(path, { ref } = {}) {
+      const url = contentsUrl(path, ref || branch);
       let j;
       try {
-        j = await request('GET', contentsUrl(path), { accept: 'application/vnd.github.object+json' });
+        j = await request('GET', url, { accept: 'application/vnd.github.object+json' });
       } catch (e) {
         if (e instanceof GitHubError && e.status === 404) return null;
         throw e;
@@ -153,7 +157,7 @@ export function createGitHubClient({ owner, repo, branch = 'main', token, fetch:
         return { text: base64ToUtf8(j.content), sha: j.sha };
       }
       // Files > 1 MB come back with encoding "none" and empty content: fetch the raw body.
-      const text = await request('GET', contentsUrl(path), { accept: 'application/vnd.github.raw+json' });
+      const text = await request('GET', url, { accept: 'application/vnd.github.raw+json' });
       return { text, sha: j.sha };
     },
 
